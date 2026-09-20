@@ -65,6 +65,22 @@ CSV_LOG = True              # Export des logs
 
 LIQUIDITY_RANK = {"low": 0, "medium": 1, "high": 2}
 
+# Calendrier boursier par pays (Heure locale d'ouverture et fermeture)
+MARKET_HOURS = {
+    "US": {"tz": "America/New_York", "open": (9, 30), "close": (16, 0)},
+    "CA": {"tz": "America/Toronto", "open": (9, 30), "close": (16, 0)},
+    "BR": {"tz": "America/Sao_Paulo", "open": (10, 0), "close": (17, 0)},
+    "GB": {"tz": "Europe/London", "open": (8, 0), "close": (16, 30)},
+    "DE": {"tz": "Europe/Berlin", "open": (9, 0), "close": (17, 30)},
+    "CH": {"tz": "Europe/Zurich", "open": (9, 0), "close": (17, 30)},
+    "SE": {"tz": "Europe/Stockholm", "open": (9, 0), "close": (17, 30)},
+    "DK": {"tz": "Europe/Copenhagen", "open": (9, 0), "close": (17, 0)},
+    "NO": {"tz": "Europe/Oslo", "open": (9, 0), "close": (16, 20)},
+    "FI": {"tz": "Europe/Helsinki", "open": (10, 0), "close": (18, 20)},
+    "NL": {"tz": "Europe/Amsterdam", "open": (9, 0), "close": (17, 30)},
+    "KR": {"tz": "Asia/Seoul", "open": (9, 0), "close": (15, 30)}
+}
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -86,17 +102,36 @@ signal.signal(signal.SIGINT, _stop)
 signal.signal(signal.SIGTERM, _stop)
 
 
+def is_market_open(country, dt_utc):
+    """Vérifie si le marché du pays est ouvert à l'instant T (hors week-ends)."""
+    if dt_utc.weekday() >= 5:  # 5 = Samedi, 6 = Dimanche
+        return False
+        
+    schedule = MARKET_HOURS.get(country)
+    if not schedule:
+        return True  # Par défaut, on laisse passer si le pays est inconnu
+        
+    tz = ZoneInfo(schedule["tz"])
+    local_time = dt_utc.astimezone(tz)
+    
+    open_time = local_time.replace(hour=schedule["open"][0], minute=schedule["open"][1], second=0, microsecond=0)
+    close_time = local_time.replace(hour=schedule["close"][0], minute=schedule["close"][1], second=0, microsecond=0)
+    
+    return open_time <= local_time <= close_time
+
+
 # --------------------------------------------------------------------------
 # Chargement de l'univers
 # --------------------------------------------------------------------------
 
 class Pair:
-    __slots__ = ("id", "company", "a", "b", "ratio", "currency", "universe",
+    __slots__ = ("id", "company", "country", "a", "b", "ratio", "currency", "universe",
                  "liquidity", "structure", "mu", "sigma", "n_obs")
 
     def __init__(self, raw):
         self.id = raw["id"]
         self.company = raw.get("company", raw["id"])
+        self.country = raw.get("country", "US")
         self.a = raw["leg_a"]["ticker"]
         self.b = raw["leg_b"]["ticker"]
         self.ratio = float(raw.get("ratio", 1))   # facteur economique A/B
@@ -300,10 +335,16 @@ def run(pairs, db_manager, strategy, broker, mailer):
                     "Donnees perimees (%.0f min). Marche probablement ferme.", age / 60
                 )
 
-        rows, alerts, missing = [], [], []
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        rows, alerts, missing, closed_markets = [], [], [], 0
+        now_utc = datetime.now(timezone.utc)
+        now = now_utc.isoformat(timespec="seconds")
 
         for pair in pairs:
+            # --- VERIFICATION DES HORAIRES D'OUVERTURE ---
+            if not is_market_open(pair.country, now_utc):
+                closed_markets += 1
+                continue
+
             pa, pb = prices.get(pair.a), prices.get(pair.b)
             if pa is None or pb is None:
                 missing.append(pair.id)
@@ -345,8 +386,13 @@ def run(pairs, db_manager, strategy, broker, mailer):
 
         append_csv(LOG_PATH, rows)
 
-        log.info("Cycle : %d paires cotees, %d sans prix, %d signaux/alertes.",
-                 len(rows), len(missing), len(alerts))
+        if closed_markets > 0:
+            log.info("Cycle : %d paires ouvertes, %d marches fermes, %d sans prix, %d signaux/alertes.",
+                     len(rows), closed_markets, len(missing), len(alerts))
+        else:
+            log.info("Cycle : %d paires cotees, %d sans prix, %d signaux/alertes.",
+                     len(rows), len(missing), len(alerts))
+        
         if missing:
             log.debug("Sans prix : %s", ", ".join(missing))
 
@@ -408,7 +454,8 @@ def run(pairs, db_manager, strategy, broker, mailer):
             last_report_date = now_ny.date()
 
         elapsed = time.time() - cycle_start
-        time.sleep(max(1.0, POLL_INTERVAL - elapsed))
+        sleep_time = POLL_INTERVAL * 5 if closed_markets == len(pairs) else POLL_INTERVAL
+        time.sleep(max(1.0, sleep_time - elapsed))
 
     log.info("Arrete.")
 
