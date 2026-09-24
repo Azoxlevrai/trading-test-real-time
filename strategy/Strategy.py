@@ -8,12 +8,16 @@ class DualClassArbitrage:
     """
     Moteur de generation de signaux d'arbitrage statistique.
     Parametres optimises : Z-Entry = 1.5, Window = 15.
-    Integre un systeme anti-whipsaw (Cooldown) et une detention minimale (Hold Period).
+    Integre un systeme anti-whipsaw (Cooldown), une detention minimale (Hold Period),
+    et un filtre de deviation minimale pour absorber les frais.
     """
-    def __init__(self, risk_manager: RiskManager, z_entry=1.5, z_exit=0.0, cooldown_hours=24, min_hold_minutes=15):
+    def __init__(self, risk_manager: RiskManager, z_entry=1.5, z_exit=0.0, cooldown_hours=24, min_hold_minutes=15, min_deviation_pct=0.4):
         self.z_entry = z_entry
         self.z_exit = z_exit
         self.risk_manager = risk_manager
+        
+        # Nouveau filtre : Deviation minimale en % pour couvrir les frais (ex: 0.4%)
+        self.min_deviation_pct = min_deviation_pct
         
         # Cooldown : Temps de pause (en secondes) apres la fermeture d'une paire
         self.cooldown_seconds = cooldown_hours * 3600
@@ -23,10 +27,11 @@ class DualClassArbitrage:
         self.min_hold_seconds = min_hold_minutes * 60
         self.last_opened = {}  # Dictionnaire {pair_id: timestamp_d_ouverture}
 
-    def evaluate_signal(self, pair_id, current_z_score, price_a, price_b, current_equity):
+    def evaluate_signal(self, pair_id, current_z_score, price_a, price_b, current_equity, sigma=None):
         """
         Analyse le Z-Score en temps reel et coordonne l'ouverture/fermeture 
         avec le Risk Manager et le capital dynamique.
+        Le parametre 'sigma' permet de filtrer la deviation reelle en %.
         """
         if current_z_score == "":
             return {"action": "NONE", "pair": pair_id}
@@ -63,6 +68,15 @@ class DualClassArbitrage:
 
         # 3. VERIFICATION D'ENTREE
         if abs(z) >= self.z_entry:
+            
+            # Filtre de rentabilite : la deviation de prix doit depasser les frais
+            if sigma is not None:
+                # La deviation en % = |Z-Score * Ecart-Type| * 100
+                deviation_pct = abs(z * sigma) * 100
+                if deviation_pct < self.min_deviation_pct:
+                    log.debug(f"[STRATEGY] Rejet {pair_id}: Z={z:.2f} valide mais deviation ({deviation_pct:.2f}%) trop faible pour absorber les frais.")
+                    return {"action": "NONE", "pair": pair_id}
+
             direction = "LONG_SPREAD" if z < -self.z_entry else "SHORT_SPREAD"
             
             # Consultation du gestionnaire de risques
