@@ -121,6 +121,7 @@ class PaperBroker:
             "qty_b": qty_b,
             "entry_price_a": exec_price_a,
             "entry_price_b": exec_price_b,
+            "entry_fees": trade_fees,
             "unrealized_pnl": 0.0,
             "last_fee_timestamp": time.time(),
             "accumulated_borrow_fees": 0.0
@@ -188,25 +189,29 @@ class PaperBroker:
             exec_price_b = self._apply_slippage(price_b, "SELL")
 
         self.update_market_prices(pair_id, exec_price_a, exec_price_b)
-        final_pnl = pos["unrealized_pnl"]
+        final_gross_pnl = pos["unrealized_pnl"]
         borrow_fees = pos["accumulated_borrow_fees"]
+        entry_fees = pos.get("entry_fees", 0.0)
 
         exit_exposure = (pos["qty_a"] * exec_price_a) + (pos["qty_b"] * exec_price_b)
         trade_fees = exit_exposure * self.fee_rate
         self.cash -= trade_fees
         self.total_fees_paid += trade_fees
 
-        self.cash += pos["allocated_capital"] + final_pnl
-        self.total_realized_pnl += (final_pnl - borrow_fees - trade_fees)
+        self.cash += pos["allocated_capital"] + final_gross_pnl
         
-        # Enregistrement de la transaction
+        # Calcul du PnL Net (Gain brut - Frais de sortie - Frais d'entree - Frais d'emprunt)
+        net_pnl = final_gross_pnl - trade_fees - entry_fees - borrow_fees
+        self.total_realized_pnl += net_pnl
+        
+        # Enregistrement de la transaction avec le PnL Net
         self._log_transaction(pair_id, "CLOSE", pos["direction"], exec_price_a, exec_price_b, 
-                              pos["allocated_capital"], pos["leverage"], trade_fees, borrow_fees, final_pnl)
+                              pos["allocated_capital"], pos["leverage"], trade_fees, borrow_fees, net_pnl)
         
-        log.info(f"[BROKER] EXECUTE CLOSE sur {pair_id}. PnL Brut: {final_pnl:.2f}$ | Emprunt: {borrow_fees:.2f}$ | Exec: {trade_fees:.2f}$.")
+        log.info(f"[BROKER] EXECUTE CLOSE sur {pair_id}. PnL Net: {net_pnl:.2f}$ (Brut: {final_gross_pnl:.2f}$ | Frais totaux: {(entry_fees + trade_fees + borrow_fees):.2f}$).")
         
         del self.positions[pair_id]
-        return final_pnl
+        return net_pnl
 
     def get_portfolio_status(self):
         """Etat global incluant l'exposition et le PnL latent."""
