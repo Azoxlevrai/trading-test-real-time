@@ -19,6 +19,12 @@ Principe :
   7. L'appel de marge (Margin Call) et le prelevement continu des interets sont integres.
   8. Un bilan quotidien est envoye par e-mail a la cloture du marche (16h00 NY).
 
+Corrections issues de la revue des mauvais trades (Volvo, Berkshire) :
+  - entrees/sorties decidees uniquement en fin de seance (logique swing du backtest) ;
+  - ratio lisse (mediane des derniers cycles) et prix des deux jambes synchrones ;
+  - sigma transmis a la strategie : on n'entre que si l'ecart couvre les couts reels ;
+  - paires dont le sigma est trop faible pour couvrir les frais exclues au demarrage.
+
 Le spread est un RATIO de deux prix dans la meme devise : il est donc
 insensible au taux de change et aux niveaux absolus.
 """
@@ -29,7 +35,9 @@ import math
 import os
 import signal
 import sys
+import statistics
 import time
+from collections import deque
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -56,9 +64,16 @@ LOG_PATH = os.path.join(CURRENT_DIR, "spreads.csv")
 # Variables de configuration optimisees
 POLL_INTERVAL = 60          # secondes entre deux tours
 HISTORY_PERIOD = "5y"       # profondeur de la base (lissage des anomalies)
-ZSCORE_WINDOW = 30          # jours pour moyenne/ecart-type
+ZSCORE_WINDOW = 15          # jours pour moyenne/ecart-type (valeur optimisee au backtest ; etait 30 en live)
 ZSCORE_ALERT = 1.5          # seuil d'alerte Z-Entry
-MAX_STALENESS = 900         # secondes avant de juger un prix perime
+MAX_STALENESS = 900         # secondes avant de juger un prix perime (avertissement global)
+MAX_LEG_SKEW = 300          # ecart max (s) entre les derniers prix des deux jambes, sinon paire ignoree
+SMOOTH_N = 5                # nb de cycles pour la mediane du ratio (anti rebond bid/ask)
+MIN_SAMPLES = 3             # nb mini de cycles avant d'emettre un signal
+DECISION_WINDOW_MIN = 30    # decisions uniquement dans les N dernieres minutes de la seance
+DECISION_CUTOFF_MIN = 2     # ... en s'arretant N minutes avant la cloture
+FEE_RATE = 0.001            # frais par execution (broker ET strategie)
+ANNUAL_BORROW_RATE = 0.04   # cout d'emprunt annuel de la jambe short (broker ET strategie)
 MIN_LIQUIDITY = "high"      # low | medium | high
 UNIVERSE = "msci_world"     # all | msci_world | hors_indice
 CSV_LOG = True              # Export des logs
@@ -118,6 +133,21 @@ def is_market_open(country, dt_utc):
     close_time = local_time.replace(hour=schedule["close"][0], minute=schedule["close"][1], second=0, microsecond=0)
     
     return open_time <= local_time <= close_time
+
+
+def in_decision_window(country, dt_utc, window_min=DECISION_WINDOW_MIN, cutoff_min=DECISION_CUTOFF_MIN):
+    """Vrai pendant les `window_min` dernieres minutes de la seance (hors `cutoff_min` finales).
+
+    Le backtest decidait sur des cloture quotidiennes : en live on ne decide donc
+    qu'en fin de seance, pas sur chaque minute de bruit intraday.
+    """
+    schedule = MARKET_HOURS.get(country)
+    if not schedule:
+        return True
+    local = dt_utc.astimezone(ZoneInfo(schedule["tz"]))
+    close = local.replace(hour=schedule["close"][0], minute=schedule["close"][1], second=0, microsecond=0)
+    minutes_to_close = (close - local).total_seconds() / 60.0
+    return cutoff_min <= minutes_to_close <= window_min
 
 
 # --------------------------------------------------------------------------
@@ -237,7 +267,7 @@ def build_baseline(pairs):
             continue
 
         series = pd.concat([closes[pair.a], closes[pair.b]], axis=1).dropna()
-        if len(series) < 30:
+        if len(series) < ZSCORE_WINDOW:
             log.warning("[%s] historique trop court (%d points)", pair.id, len(series))
             continue
 
@@ -245,7 +275,7 @@ def build_baseline(pairs):
         ratios = ratios[(ratios > 0) & ratios.notna()]
         log_ratios = ratios.apply(math.log).tail(ZSCORE_WINDOW)
 
-        if len(log_ratios) < 30:
+        if len(log_ratios) < ZSCORE_WINDOW:
             log.warning("[%s] pas assez de ratios valides", pair.id)
             continue
 
@@ -263,27 +293,57 @@ def build_baseline(pairs):
     log.info("Base statistique prete : %d/%d paires exploitables.", usable, len(pairs))
 
 
+def filter_viable_pairs(pairs, strategy):
+    """Exclut les paires sans base statistique ou dont le sigma est trop faible pour couvrir les couts."""
+    log.info("Seuil de rentabilite : %.2f%% du ratio | ecart minimal a l'entree : %.2f%% (x%.1f)",
+             strategy.breakeven_pct(), strategy.min_edge_pct, strategy.edge_multiple)
+    if not any(p.mu is not None and p.sigma for p in pairs):
+        raise ValueError("Aucune base statistique calculee (Yahoo indisponible ?). Arret.")
+
+    kept = []
+    for pair in pairs:
+        if pair.mu is None or not pair.sigma:
+            log.warning("[%s] exclue : pas de base statistique exploitable", pair.id)
+            continue
+        ok, reason = strategy.is_pair_viable(pair.sigma)
+        if not ok:
+            log.warning("[%s] exclue (non rentable apres frais) : %s", pair.id, reason)
+            continue
+        kept.append(pair)
+
+    if not kept:
+        raise ValueError("Aucune paire rentable apres filtre des couts. Verifiez les parametres de frais.")
+    log.info("%d/%d paires retenues apres filtre de rentabilite.", len(kept), len(pairs))
+    return kept
+
+
 def fetch_last_prices(tickers):
-    """Dernier prix intraday connu pour chaque ticker, en un seul appel groupe."""
+    """Dernier prix intraday et horodatage (UTC) de ce prix pour chaque ticker, en un seul appel groupe.
+
+    Repli sur bougies quotidiennes si l'intraday est indisponible : dans ce cas on ne
+    renvoie AUCUN horodatage, ce qui interdit tout trade (jamais de decision sur un close d'hier).
+    """
     closes = _close_frame(tickers, period="1d", interval="1m")
+    intraday = not closes.empty
     if closes.empty:
-        # repli : bougie quotidienne (marche ferme, ou intraday indisponible)
         closes = _close_frame(tickers, period="5d", interval="1d")
     if closes.empty:
-        return {}, None
+        return {}, {}
 
-    prices = {}
+    prices, stamps = {}, {}
     for col in closes.columns:
         series = closes[col].dropna()
-        if not series.empty:
-            prices[col] = float(series.iloc[-1])
-
-    last_ts = closes.index[-1]
-    if isinstance(last_ts, pd.Timestamp):
-        last_ts = last_ts.to_pydatetime()
-        if last_ts.tzinfo is None:
-            last_ts = last_ts.replace(tzinfo=timezone.utc)
-    return prices, last_ts
+        if series.empty:
+            continue
+        prices[col] = float(series.iloc[-1])
+        if intraday:
+            ts = series.index[-1]
+            if isinstance(ts, pd.Timestamp):
+                ts = ts.to_pydatetime()
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            stamps[col] = ts.astimezone(timezone.utc)
+    return prices, stamps
 
 
 # --------------------------------------------------------------------------
@@ -309,6 +369,7 @@ def run(pairs, db_manager, strategy, broker, mailer):
     write_csv_header(LOG_PATH)
     
     last_report_date = None
+    ratio_buf = {}   # {pair_id: deque des derniers ratios} pour le lissage
 
     while _running:
         cycle_start = time.time()
@@ -317,7 +378,7 @@ def run(pairs, db_manager, strategy, broker, mailer):
         current_equity = broker.get_portfolio_status()["valeur_totale"]
         
         try:
-            prices, last_ts = fetch_last_prices(tickers)
+            prices, stamps = fetch_last_prices(tickers)
         except Exception as exc:  # reseau, 429, parsing Yahoo...
             log.error("Echec de recuperation des prix : %s", exc)
             time.sleep(min(POLL_INTERVAL, 120))
@@ -328,6 +389,7 @@ def run(pairs, db_manager, strategy, broker, mailer):
             time.sleep(POLL_INTERVAL)
             continue
 
+        last_ts = max(stamps.values()) if stamps else None
         if last_ts is not None:
             age = (datetime.now(timezone.utc) - last_ts).total_seconds()
             if age > MAX_STALENESS:
@@ -335,7 +397,7 @@ def run(pairs, db_manager, strategy, broker, mailer):
                     "Donnees perimees (%.0f min). Marche probablement ferme.", age / 60
                 )
 
-        rows, alerts, missing, closed_markets = [], [], [], 0
+        rows, alerts, missing, stale_legs, closed_markets = [], [], [], [], 0
         now_utc = datetime.now(timezone.utc)
         now = now_utc.isoformat(timespec="seconds")
 
@@ -350,6 +412,12 @@ def run(pairs, db_manager, strategy, broker, mailer):
                 missing.append(pair.id)
                 continue
 
+            # --- SYNCHRONISME DES JAMBES : jamais de ratio fabrique par un prix perime ---
+            ts_a, ts_b = stamps.get(pair.a), stamps.get(pair.b)
+            if ts_a is None or ts_b is None or abs((ts_a - ts_b).total_seconds()) > MAX_LEG_SKEW:
+                stale_legs.append(pair.id)
+                continue
+
             ratio = pair.normalised(pa, pb)
             if ratio is None or ratio <= 0:
                 continue
@@ -362,23 +430,22 @@ def run(pairs, db_manager, strategy, broker, mailer):
 
             premium = (ratio - 1) * 100
             z_str = ""
-            
-            # --- SYSTEME HYBRIDE ---
-            mu, sigma = pair.mu, pair.sigma
-            db_stats = db_manager.get_rolling_stats(pair.id, window_days=ZSCORE_WINDOW)
-            if db_stats and db_stats.get('count', 0) >= 30 and db_stats.get('sigma'):
-                pass
 
-            if mu is not None and sigma:
-                z = (math.log(ratio) - mu) / sigma
-                
-                # --- EVALUATION STRATEGIQUE ---
-                trade_signal = strategy.evaluate_signal(pair.id, z, pa, pb, current_equity)
-                
-                if trade_signal["action"] in ["OPEN", "CLOSE", "BLOCKED"]:
-                    alerts.append((pair, ratio, premium, z, trade_signal, pa, pb))
-                    
+            # --- LISSAGE : mediane des derniers ratios (anti rebond bid/ask) ---
+            buf = ratio_buf.setdefault(pair.id, deque(maxlen=SMOOTH_N))
+            buf.append(ratio)
+
+            mu, sigma = pair.mu, pair.sigma
+            if mu is not None and sigma and len(buf) >= MIN_SAMPLES:
+                z = (math.log(statistics.median(buf)) - mu) / sigma
                 z_str = round(z, 2)
+
+                # --- EVALUATION STRATEGIQUE : uniquement en fin de seance (logique swing) ---
+                if in_decision_window(pair.country, now_utc):
+                    trade_signal = strategy.evaluate_signal(pair.id, z, pa, pb, current_equity, sigma=sigma)
+
+                    if trade_signal["action"] in ["OPEN", "CLOSE", "BLOCKED"]:
+                        alerts.append((pair, ratio, premium, z, trade_signal, pa, pb))
 
             rows.append([now, pair.id, pair.a, pair.b,
                          round(pa, 4), round(pb, 4), round(ratio, 6),
@@ -395,6 +462,8 @@ def run(pairs, db_manager, strategy, broker, mailer):
         
         if missing:
             log.debug("Sans prix : %s", ", ".join(missing))
+        if stale_legs:
+            log.debug("Jambes desynchronisees ou prix perimes (ignorees) : %s", ", ".join(stale_legs))
 
         # --- TRAITEMENT DES SIGNAUX PAR LE BROKER ---
         for pair, ratio, premium, z, trade_signal, pa, pb in sorted(alerts, key=lambda x: -abs(x[3])):
@@ -482,7 +551,8 @@ if __name__ == "__main__":
     risk_manager = RiskManager(max_exposure_pct=0.90, positions_limit=10, leverage=2.5, maintenance_margin_pct=0.15)
     
     # 3. Initialisation de la strategie
-    strategy = DualClassArbitrage(risk_manager=risk_manager, z_entry=ZSCORE_ALERT, z_exit=0.0)
+    strategy = DualClassArbitrage(risk_manager=risk_manager, z_entry=ZSCORE_ALERT, z_exit=0.0,
+                                  fee_rate=FEE_RATE, annual_borrow_rate=ANNUAL_BORROW_RATE)
 
     # 4. Initialisation du Paper Broker et des chemins de Logs
     logs_dir = os.path.join(CURRENT_DIR, "logs")
@@ -492,11 +562,12 @@ if __name__ == "__main__":
 
     broker = PaperBroker(
         initial_capital=10000.0, 
-        fee_rate=0.001, 
-        annual_borrow_rate=0.04,
+        fee_rate=FEE_RATE,
+        annual_borrow_rate=ANNUAL_BORROW_RATE,
         transactions_csv=transactions_path,
         portfolio_json=portfolio_path
     )
 
     build_baseline(pairs)
+    pairs = filter_viable_pairs(pairs, strategy)
     run(pairs, db_manager, strategy, broker, mailer)

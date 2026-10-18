@@ -22,19 +22,6 @@
       "notes": "La paire de reference. Spread historiquement tres serre (<1%), mean-reverting."
     },
     {
-      "id": "berkshire",
-      "company": "Berkshire Hathaway",
-      "country": "US",
-      "currency": "USD",
-      "universe": "msci_world",
-      "structure": "dual_class",
-      "leg_a": { "ticker": "BRK-A", "class": "Class A", "votes": 10000 },
-      "leg_b": { "ticker": "BRK-B", "class": "Class B", "votes": 1 },
-      "liquidity": "high",
-      "ratio": 1500,
-      "notes": "Ratio economique 1:1500. Comparer BRK-A / (1500 * BRK-B). Conversion A->B autorisee, donc plancher structurel."
-    },
-    {
       "id": "fox",
       "company": "Fox Corporation",
       "country": "US",
@@ -616,18 +603,6 @@
       "notes": "INVE-B cote souvent au-dessus de INVE-A. Double interet: spread + decote de holding."
     },
     {
-      "id": "volvo",
-      "company": "AB Volvo",
-      "country": "SE",
-      "currency": "SEK",
-      "universe": "msci_world",
-      "structure": "dual_class",
-      "leg_a": { "ticker": "VOLV-A.ST", "class": "Class A", "votes": 1 },
-      "leg_b": { "ticker": "VOLV-B.ST", "class": "Class B", "votes": 0.1 },
-      "liquidity": "high",
-      "notes": ""
-    },
-    {
       "id": "ericsson",
       "company": "Telefonaktiebolaget LM Ericsson",
       "country": "SE",
@@ -1015,6 +990,22 @@
       "leg_b": { "ticker": "ELET6.SA", "class": "PNB", "votes": 0 },
       "liquidity": "medium",
       "notes": ""
+    }
+  ],
+  "retires": [
+    {
+      "id": "berkshire",
+      "leg_a": "BRK-A",
+      "leg_b": "BRK-B",
+      "date": "2026-10-18",
+      "raison": "Ecart trop faible pour couvrir les couts d'un aller-retour (~0,75 % du ratio). Trade du 18/10 : gain brut ~0, perte nette 4,26$. Conversion A->B possible : le spread est structurellement ecrase."
+    },
+    {
+      "id": "volvo",
+      "leg_a": "VOLV-A.ST",
+      "leg_b": "VOLV-B.ST",
+      "date": "2026-10-18",
+      "raison": "Meme cause : gain brut ~0 apres 16 min, perte nette 5,04$. Ecart-type du ratio trop faible face aux frais. A reintegrer seulement si Validate_Tickers.py le declare viable."
     }
   ],
   "exclus": {

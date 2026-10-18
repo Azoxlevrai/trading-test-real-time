@@ -1,5 +1,5 @@
 """
-Validation des tickers de Tracked_Stocke.json contre Yahoo Finance.
+Validation des tickers de Tracked_Stocks.json contre Yahoo Finance.
 
 A lancer AVANT toute utilisation en production. Les tickers du fichier ont
 ete etablis a partir de la structure capitalistique des societes, pas
@@ -11,11 +11,14 @@ Le script signale pour chaque paire :
   - les jambes dont l'historique ne se recouvre pas ;
   - le volume median, pour confirmer le champ "liquidity" ;
   - la prime moyenne et sa volatilite, pour reperer les paires reellement
-    mean-reverting.
+    mean-reverting ;
+  - la VIABILITE apres frais : sigma roulant (meme fenetre que le bot) compare
+    au seuil de rentabilite de la strategie. Une paire dont le sigma est trop
+    faible ne peut pas etre rentable (cas Volvo / Berkshire).
 
 Usage :
     python data/validate_tickers.py
-    python data/validate_tickers.py --fix   # ecrit Tracked_Stocke.clean.json
+    python data/validate_tickers.py --fix   # ecrit Tracked_Stocks.clean.json
 """
 
 import argparse
@@ -23,13 +26,22 @@ import json
 import math
 import os
 import sys
+from datetime import date
 
 import pandas as pd
 import yfinance as yf
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-JSON_PATH = os.path.join(CURRENT_DIR, "Tracked_Stocke.json")
-CLEAN_PATH = os.path.join(CURRENT_DIR, "Tracked_Stocke.clean.json")
+sys.path.insert(0, os.path.dirname(CURRENT_DIR))   # racine du projet (imports strategy.*)
+
+from strategy.Risks import RiskManager                      # noqa: E402
+from strategy.Strategy import DualClassArbitrage            # noqa: E402
+
+JSON_PATH = os.path.join(CURRENT_DIR, "Tracked_Stocks.json")
+CLEAN_PATH = os.path.join(CURRENT_DIR, "Tracked_Stocks.clean.json")
+
+# A garder identique a ZSCORE_WINDOW de Market_Stream.py
+WINDOW = 15
 
 PERIOD = "1y"
 BATCH = 40
@@ -62,6 +74,16 @@ def download(tickers):
     return pd.DataFrame(closes), pd.DataFrame(volumes)
 
 
+def _retire(pair, reason):
+    return {
+        "id": pair["id"],
+        "leg_a": pair["leg_a"]["ticker"],
+        "leg_b": pair["leg_b"]["ticker"],
+        "date": date.today().isoformat(),
+        "raison": reason,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fix", action="store_true",
@@ -80,7 +102,13 @@ def main():
         print("ERREUR : aucune donnee recuperee. Yahoo bloque (429 ?) ou reseau indisponible.")
         sys.exit(1)
 
+    # Memes parametres de couts que le bot (valeurs par defaut de la strategie)
+    strategy = DualClassArbitrage(RiskManager())
+    print(f"Seuil de rentabilite : {strategy.breakeven_pct():.2f}% du ratio | "
+          f"ecart minimal a l'entree : {strategy.min_edge_pct:.2f}% | z max exploitable : {strategy.z_max_viable}\n")
+
     ok, ko = [], []
+    viable_pairs, retired = [], []
     rows = []
 
     for p in pairs:
@@ -90,12 +118,14 @@ def main():
         problems = [t for t in (a, b) if t not in closes.columns or closes[t].dropna().empty]
         if problems:
             ko.append(p["id"])
+            retired.append(_retire(p, f"tickers sans donnees Yahoo : {', '.join(problems)}"))
             print(f"  [KO]  {p['id']:<24} tickers sans donnees : {', '.join(problems)}")
             continue
 
         joint = pd.concat([closes[a], closes[b]], axis=1).dropna()
         if len(joint) < 60:
             ko.append(p["id"])
+            retired.append(_retire(p, f"seulement {len(joint)} seances communes"))
             print(f"  [KO]  {p['id']:<24} seulement {len(joint)} seances communes")
             continue
 
@@ -108,7 +138,17 @@ def main():
         vol_b = float(volumes[b].dropna().median()) if b in volumes else 0.0
         thin = min(vol_a, vol_b)
 
+        # Sigma roulant (comme le bot) : mediane sur l'annee
+        roll = log_ratio.rolling(WINDOW).std(ddof=1).dropna()
+        sig_med = float(roll.median()) if len(roll) else 0.0
+        viable, reason = strategy.is_pair_viable(sig_med)
+        z_req = strategy.required_z(sig_med)
+
         ok.append(p)
+        if viable:
+            viable_pairs.append(p)
+        else:
+            retired.append(_retire(p, "non rentable apres frais : " + reason))
         rows.append({
             "id": p["id"],
             "a": a, "b": b,
@@ -120,6 +160,9 @@ def main():
             "vol_median_faible": int(thin),
             "liquidity_json": p.get("liquidity", ""),
             "sigma_log": round(log_ratio.std(ddof=1), 4),
+            f"sigma_{WINDOW}j_%": round(sig_med * 100, 2),
+            "z_requis": round(z_req, 1) if math.isfinite(z_req) else "inf",
+            "viable": "oui" if viable else "NON",
         })
 
     print()
@@ -137,13 +180,20 @@ def main():
                 print(f"  {r['id']:<24} JSON={r['liquidity_json']:<7} "
                       f"observe={expected:<7} (volume median jambe faible : {r['vol_median_faible']:,})")
 
-    print(f"\nResultat : {len(ok)} paires valides, {len(ko)} invalides.")
+    non_viables = [r for r in retired if r["id"] not in ko]
+    print(f"\nResultat : {len(ok)} paires avec donnees, {len(ko)} invalides, "
+          f"{len(non_viables)} non rentables apres frais, {len(viable_pairs)} exploitables.")
     if ko:
         print("Invalides :", ", ".join(ko))
+    if non_viables:
+        print("Non rentables apres frais :")
+        for r in non_viables:
+            print(f"  - {r['id']:<24} {r['raison']}")
 
     if args.fix:
         cleaned = dict(doc) if isinstance(doc, dict) else {}
-        cleaned["pairs"] = ok
+        cleaned["pairs"] = viable_pairs
+        cleaned["retires"] = list(doc.get("retires", [])) + retired
         cleaned.pop("warning", None)
         with open(CLEAN_PATH, "w", encoding="utf-8") as fh:
             json.dump(cleaned, fh, indent=2, ensure_ascii=False)
